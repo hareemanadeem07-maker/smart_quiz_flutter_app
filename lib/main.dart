@@ -1,8 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'utils/quiz_logic.dart';
 
 void main() => runApp(const SmartQuizApp());
 
@@ -110,11 +110,16 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
   bool handlingEnd = false;
   EndReason? endReason;
   String? resultMessage;
+  bool loadingStudent = true;
+  String? studentName;
+  String? studentRoll;
+  bool finalResultSaved = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _loadStudent();
     _checkNetwork();
     networkSub = Connectivity().onConnectivityChanged.listen((results) {
       final connected = results.any((r) => r != ConnectivityResult.none);
@@ -123,6 +128,139 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
         _endQuiz(EndReason.connectionLost);
       }
     });
+  }
+
+  Future<void> _loadStudent() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedRoll = prefs.getString('active_student_roll');
+    if (savedRoll != null) {
+      final savedName = prefs.getString('student_${savedRoll}_name') ?? '';
+      final isSubmitted = prefs.getBool('student_${savedRoll}_submitted') ?? false;
+      if (mounted) {
+        setState(() {
+          studentRoll = savedRoll;
+          studentName = savedName;
+          finalResultSaved = isSubmitted;
+          if (isSubmitted) {
+            submitted = true;
+            started = false;
+            endReason = EndReason.values.firstWhere(
+              (e) => e.name == (prefs.getString('student_${savedRoll}_reason') ?? 'manual'),
+              orElse: () => EndReason.manual,
+            );
+            final rawAnswers = prefs.getString('student_${savedRoll}_answers');
+            if (rawAnswers != null) {
+              final decoded = jsonDecode(rawAnswers) as Map<String, dynamic>;
+              answers
+                ..clear()
+                ..addAll(decoded.map((k, v) => MapEntry(int.parse(k), v as int)));
+            }
+            final rawSkipped = prefs.getStringList('student_${savedRoll}_skipped') ?? [];
+            skipped
+              ..clear()
+              ..addAll(rawSkipped.map(int.parse));
+          }
+          loadingStudent = false;
+        });
+      }
+    } else if (mounted) {
+      setState(() => loadingStudent = false);
+    }
+  }
+
+  Future<void> _enrollStudent(String name, String roll) async {
+    final cleanName = name.trim();
+    final cleanRoll = roll.trim().toUpperCase();
+    if (cleanName.isEmpty || cleanRoll.isEmpty) {
+      _showMessage('Please enter your name and roll number.');
+      return;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    final rolls = prefs.getStringList('enrolled_student_rolls') ?? [];
+    final alreadyEnrolled = rolls.contains(cleanRoll);
+
+    if (!alreadyEnrolled && rolls.length >= 50) {
+      _showMessage('Enrollment is full. Only 50 students can enroll.');
+      return;
+    }
+
+    if (alreadyEnrolled) {
+      final savedName = prefs.getString('student_${cleanRoll}_name') ?? '';
+      if (savedName.toLowerCase() != cleanName.toLowerCase()) {
+        _showMessage('This roll number is already enrolled with a different name.');
+        return;
+      }
+    } else {
+      rolls.add(cleanRoll);
+      await prefs.setStringList('enrolled_student_rolls', rolls);
+      await prefs.setString('student_${cleanRoll}_name', cleanName);
+    }
+
+    await prefs.setString('active_student_roll', cleanRoll);
+    if (!mounted) return;
+
+    final isSubmitted = prefs.getBool('student_${cleanRoll}_submitted') ?? false;
+    setState(() {
+      studentName = prefs.getString('student_${cleanRoll}_name') ?? cleanName;
+      studentRoll = cleanRoll;
+      finalResultSaved = isSubmitted;
+      loadingStudent = false;
+      if (isSubmitted) {
+        submitted = true;
+        started = false;
+        endReason = EndReason.values.firstWhere(
+          (e) => e.name == (prefs.getString('student_${cleanRoll}_reason') ?? 'manual'),
+          orElse: () => EndReason.manual,
+        );
+        final rawAnswers = prefs.getString('student_${cleanRoll}_answers');
+        if (rawAnswers != null) {
+          final decoded = jsonDecode(rawAnswers) as Map<String, dynamic>;
+          answers
+            ..clear()
+            ..addAll(decoded.map((k, v) => MapEntry(int.parse(k), v as int)));
+        }
+        skipped
+          ..clear()
+          ..addAll((prefs.getStringList('student_${cleanRoll}_skipped') ?? []).map(int.parse));
+      }
+    });
+  }
+
+  Future<void> _switchStudent() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('active_student_roll');
+    if (!mounted) return;
+    setState(() {
+      studentName = null;
+      studentRoll = null;
+      finalResultSaved = false;
+      submitted = false;
+      started = false;
+      endReason = null;
+      answers.clear();
+      skipped.clear();
+      current = 0;
+      remaining = durationSeconds;
+    });
+  }
+
+  Future<void> _saveFinalStudentResult(EndReason reason) async {
+    final roll = studentRoll;
+    if (roll == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('student_${roll}_submitted', true);
+    await prefs.setString('student_${roll}_reason', reason.name);
+    await prefs.setString('student_${roll}_answers', jsonEncode(
+      answers.map((key, value) => MapEntry(key.toString(), value)),
+    ));
+    await prefs.setStringList(
+      'student_${roll}_skipped',
+      skipped.map((value) => value.toString()).toList(),
+    );
+    await prefs.setInt('student_${roll}_score', _score);
+    await prefs.setBool('student_${roll}_retake_allowed', false);
+    if (mounted) setState(() => finalResultSaved = true);
   }
 
   Future<void> _checkNetwork() async {
@@ -168,6 +306,10 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
   }
 
   void _startQuiz() async {
+    if (finalResultSaved) {
+      _showMessage('Your result has already been submitted. Retake is not allowed.');
+      return;
+    }
     await _checkNetwork();
     if (!online) {
       _showMessage('An internet connection is required to start the quiz.');
@@ -201,10 +343,13 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
     await prefs.setBool('last_attempt_retake_allowed', reason != EndReason.cheating);
   }
 
-  int get _score => QuizLogic.score(
-    correctAnswers: questions.map((q) => q.answer).toList(),
-    answers: answers,
-  );
+  int get _score {
+    var score = 0;
+    answers.forEach((index, answer) {
+      if (questions[index].answer == answer) score++;
+    });
+    return score;
+  }
 
   int get _wrong => answers.length - _score;
 
@@ -219,6 +364,7 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
       started = false;
     });
     await _saveAttempt(reason);
+    await _saveFinalStudentResult(reason);
     if (!mounted) return;
     handlingEnd = false;
     if (reason == EndReason.connectionLost) {
@@ -288,16 +434,114 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
       case EndReason.timeout: return 'Time expired — auto submitted';
       case EndReason.cheating: return 'Quiz submitted due to app exit / navigation';
       case EndReason.connectionLost:
-        return 'Connection Interrupted — your internet connection was lost. Your saved answers were graded, and you can retake the quiz.';
+        return 'Connection interrupted — your saved answers were graded and this result is final.';
       default: return 'Quiz completed';
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (loadingStudent) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (studentRoll == null) return _loginPage();
     if (submitted) return _resultPage();
     if (!started) return _welcomePage();
     return _quizPage();
+  }
+
+  Widget _loginPage() {
+    final nameController = TextEditingController();
+    final rollController = TextEditingController();
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  height: 135,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF5146E5), Color(0xFF8B5CF6)],
+                    ),
+                    borderRadius: BorderRadius.circular(26),
+                  ),
+                  child: const Icon(Icons.school_rounded, size: 68, color: Colors.white),
+                ),
+                const SizedBox(height: 26),
+                const Text(
+                  'STUDENT ENROLLMENT',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 25, fontWeight: FontWeight.w900),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Enter your details to access the Flutter quiz.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.grey.shade700),
+                ),
+                const SizedBox(height: 24),
+                TextField(
+                  controller: nameController,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: InputDecoration(
+                    labelText: 'Student name',
+                    prefixIcon: const Icon(Icons.person_outline),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: rollController,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: InputDecoration(
+                    labelText: 'Roll number',
+                    prefixIcon: const Icon(Icons.badge_outlined),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Container(
+                  padding: const EdgeInsets.all(13),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEAE8FF),
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.info_outline, color: Color(0xFF5146E5)),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Only 50 students can enroll. Each roll number can submit the quiz once.',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
+                FilledButton(
+                  onPressed: () => _enrollStudent(nameController.text, rollController.text),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 17),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  child: const Text('CONTINUE', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _welcomePage() {
@@ -321,7 +565,18 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
                 const Text('SMART QUIZ', textAlign: TextAlign.center, style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, letterSpacing: 1.5)),
                 const SizedBox(height: 8),
                 Text('Flutter & App Development', textAlign: TextAlign.center, style: TextStyle(fontSize: 16, color: Colors.grey.shade700)),
-                const SizedBox(height: 28),
+                const SizedBox(height: 18),
+                Text(
+                  'Welcome, ${studentName ?? 'Student'}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                ),
+                Text(
+                  'Roll No: ${studentRoll ?? ''}',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+                ),
+                const SizedBox(height: 18),
                 _infoTile(Icons.help_outline, '50 MCQs', 'Attempt or skip each question'),
                 _infoTile(Icons.timer_outlined, '60 minutes', 'Timer starts only after pressing Start'),
                 _infoTile(Icons.wifi, 'Internet required', 'Connection is checked before starting'),
@@ -339,12 +594,17 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
                   ),
                 ),
                 const SizedBox(height: 20),
+                OutlinedButton.icon(
+                  onPressed: _switchStudent,
+                  icon: const Icon(Icons.switch_account),
+                  label: const Text('Switch student'),
+                ),
+                const SizedBox(height: 10),
                 FilledButton(
                   onPressed: _startQuiz,
                   style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 17), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
                   child: const Text('START QUIZ', style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1)),
                 ),
-                const SizedBox(height: 10),
               ],
             ),
           ),
@@ -469,7 +729,6 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
 
   Widget _resultPage() {
     final reason = endReason;
-    final retakeAllowed = reason != EndReason.cheating;
     final percentage = (_score / questions.length * 100).round();
     return Scaffold(
       appBar: AppBar(title: const Text('Quiz Result'), automaticallyImplyLeading: false),
@@ -484,6 +743,7 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
                 const Icon(Icons.emoji_events_rounded, color: Colors.white, size: 48),
                 const SizedBox(height: 8),
                 const Text('Your Result', style: TextStyle(color: Colors.white70, fontSize: 15)),
+                Text('${studentName ?? 'Student'} • ${studentRoll ?? ''}', style: const TextStyle(color: Colors.white, fontSize: 12)),
                 Text('$_score / ${questions.length}', style: const TextStyle(color: Colors.white, fontSize: 38, fontWeight: FontWeight.w900)),
                 Text('$percentage% score', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
               ]),
@@ -512,18 +772,23 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
               return _reviewTile(i, q, chosen, false, isSkipped);
             }),
             const SizedBox(height: 16),
-            if (retakeAllowed)
-              FilledButton.icon(onPressed: () => setState(() {
-                submitted = false;
-                started = false;
-                answers.clear();
-                skipped.clear();
-                current = 0;
-                remaining = durationSeconds;
-                endReason = null;
-              }), icon: const Icon(Icons.replay), label: const Text('Retake Quiz'))
-            else
-              Container(padding: const EdgeInsets.all(14), decoration: BoxDecoration(color: Colors.red.shade50, borderRadius: BorderRadius.circular(12)), child: const Text('Retake disabled: this attempt was marked as a cheating attempt.', style: TextStyle(color: Colors.red, fontWeight: FontWeight.w600))),
+            OutlinedButton.icon(
+              onPressed: _switchStudent,
+              icon: const Icon(Icons.switch_account),
+              label: const Text('Back to student login'),
+            ),
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFEAE8FF),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Text(
+                'Your result has been submitted and locked. A second attempt or result change is not allowed.',
+                style: TextStyle(color: Color(0xFF5146E5), fontWeight: FontWeight.w600),
+              ),
+            ),
           ],
         ),
       ),
@@ -542,7 +807,7 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: color.withValues(alpha: .25))),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: color.withOpacity(.25))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('Q${index + 1}. ${q.question}', style: const TextStyle(fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
