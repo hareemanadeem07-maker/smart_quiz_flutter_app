@@ -807,7 +807,7 @@ class _QuizHomePageState extends State<QuizHomePage> with WidgetsBindingObserver
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: color.withOpacity(.25))),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: color.withValues(alpha: .25))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('Q${index + 1}. ${q.question}', style: const TextStyle(fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
